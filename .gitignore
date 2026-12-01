@@ -1,3 +1,5 @@
 target/
 /docx2md.exe
 /icon.png
+/docx2md.exe.sha256
+/.release-notes.md

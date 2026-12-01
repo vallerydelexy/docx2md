@@ -1,5 +1,8 @@
 <img src="assets/lockup.png" alt="docx2md" width="480">
 
+[![release](https://img.shields.io/github/v/release/vallerydelexy/docx2md?color=15202B)](../../releases)
+[![license](https://img.shields.io/github/license/vallerydelexy/docx2md?color=15202B)](LICENSE)
+
 A small window over [pandoc](https://pandoc.org): Word documents to Markdown
 and back, with equations and figures intact.
 
