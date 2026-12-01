@@ -1,0 +1,6 @@
+{
+  "name": "docx2md",
+  "identifier": "app.docx2md",
+  "version": "0.1.0",
+  "out": "build"
+}

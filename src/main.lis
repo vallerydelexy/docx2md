@@ -1,0 +1,431 @@
+import "go:fmt"
+// docx2md - a small window over pandoc: Word documents to Markdown and back.
+import "go:github.com/egoist/mygo"
+import "go:github.com/egoist/mygo/ui"
+import "go:os"
+import "go:path/filepath"
+
+struct App {
+  mode: int,
+  files: Slice<string>,
+  out: string,
+  log: Slice<string>,
+  busy: bool,
+  win: Option<Ref<mygo.Window>>,
+}
+
+fn ext_of(mode: int) -> string {
+  if mode == 0 { ".docx" } else { ".md" }
+}
+
+fn kind_of(mode: int) -> string {
+  if mode == 0 { "Word documents" } else { "Markdown files" }
+}
+
+impl App {
+  fn line(self: mut Ref<Self>, text: string) {
+    self.log = self.log.append(text)
+  }
+
+  // Takes the files of the direction it is in; files of the other direction
+  // switch it over, so either kind can be picked, dropped or named on the
+  // command line. Returns how many were added.
+  fn add(self: mut Ref<Self>, paths: Slice<string>) -> int {
+    let fits = paths.filter(|p| has_ext(p, ext_of(self.mode)))
+    if fits.is_empty() && paths.any(|p| has_ext(p, ext_of(1 - self.mode))) {
+      self.mode = 1 - self.mode
+      self.files = []
+      self.out = ""
+      self.log = []
+    }
+    let mut added = 0
+    for path in paths {
+      if has_ext(path, ext_of(self.mode)) && !self.files.contains(path) {
+        self.files = self.files.append(path)
+        added += 1
+      }
+    }
+    added
+  }
+}
+
+// Files and folders named on the command line, as dropping them would.
+fn seed_from_args(app: mut Ref<App>) {
+  let args = os.Args
+  for i in 1..args.length() {
+    let path = args[i]
+    if is_dir(path) {
+      let added = app.add(dir_files(path, ".docx").append(dir_files(path, ".md")...))
+      app.line(f"{added} {kind_of(app.mode)} in {path}")
+    } else if has_ext(path, ".docx") || has_ext(path, ".md") {
+      let added = app.add([path])
+      if added > 0 { app.line(f"{filepath.Base(path)}: {kind_of(app.mode)}") }
+    } else {
+      app.line(f"skipped {path}: not a folder, .docx or .md file")
+    }
+  }
+}
+
+fn pick_files(app: mut Ref<App>) {
+  let mode = app.mode
+  let Some(win) = app.win else {
+    return
+  }
+  let _ = mode
+  task {
+    let opts = mygo.OpenDialogOptions {
+      Title: "Choose Word or Markdown files",
+      Multiple: true,
+      Filters: [
+        mygo.FileFilter {
+          Name: "Word and Markdown",
+          Extensions: [".docx", ".md"],
+          ..,
+        },
+      ],
+      ..,
+    }
+    match mygo.Dialog.Open(opts) {
+      Ok(chosen) => win.Update(|| {
+        let added = app.add(chosen)
+        if added > 0 { app.line(f"{added} {kind_of(app.mode)} added") }
+      }),
+      Err(e) => win.Update(|| app.line(f"dialog: {e}")),
+    }
+  }
+}
+
+fn pick_folder(app: mut Ref<App>) {
+  let Some(win) = app.win else {
+    return
+  }
+  task {
+    let opts = mygo.OpenDialogOptions {
+      Title: "Choose a folder",
+      Directory: true,
+      ..,
+    }
+    match mygo.Dialog.Open(opts) {
+      Ok(chosen) => if !chosen.is_empty() {
+        let folder = chosen[0]
+        win.Update(|| {
+          let added = app.add(dir_files(folder, ".docx").append(dir_files(
+            folder,
+            ".md",
+          )...))
+          app.line(f"{added} {kind_of(app.mode)} in {folder}")
+        })
+      },
+      Err(e) => win.Update(|| app.line(f"dialog: {e}")),
+    }
+  }
+}
+
+fn pick_out_dir(app: mut Ref<App>) {
+  let Some(win) = app.win else {
+    return
+  }
+  task {
+    let opts = mygo.OpenDialogOptions {
+      Title: "Save into",
+      DefaultPath: app.out,
+      Directory: true,
+      ..,
+    }
+    match mygo.Dialog.Open(opts) {
+      Ok(chosen) => if !chosen.is_empty() {
+        win.Update(|| {
+          app.out = chosen[0]
+        })
+      },
+      Err(e) => win.Update(|| app.line(f"dialog: {e}")),
+    }
+  }
+}
+
+fn abort(app: mut Ref<App>, win: Ref<mygo.Window>, message: string) {
+  win.Update(|| {
+    app.line(message)
+    app.busy = false
+  })
+}
+
+fn start_convert(app: mut Ref<App>) {
+  if app.busy || app.files.is_empty() { return }
+  let Some(win) = app.win else {
+    return
+  }
+  let mode = app.mode
+  let files = app.files.clone()
+  let out = if app.out.is_empty() { default_out(files, mode) } else { app.out }
+  app.busy = true
+  app.log = []
+  app.out = out
+  app.line(f"{files.length()} file(s) into {out}")
+  task {
+    let pandoc = match find_pandoc() {
+      Ok(found) => found,
+      Err(e) => {
+        abort(app, win, f"error: {e} - install pandoc, or set PANDOC")
+        return
+      },
+    }
+    let filter = if mode == 0 {
+      match write_filter() {
+        Ok(path) => path,
+        Err(e) => {
+          abort(app, win, f"error: {e}")
+          return
+        },
+      }
+    } else {
+      ""
+    }
+    if let Err(e) = os.MkdirAll(out, 0o755) {
+      abort(app, win, f"error: cannot create {out}: {e}")
+      return
+    }
+    let failed = run_batch(pandoc, filter, files, out, mode, |line| {
+      win.Update(|| app.line(line))
+    })
+    win.Update(|| {
+      app.busy = false
+      if failed == 0 {
+        app.line("done")
+      } else {
+        app.line(f"done with {failed} failure(s)")
+      }
+    })
+  }
+}
+
+fn title_bar(c: Ref<ui.Context>) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let _ = ui
+    .Row(c)
+    .AlignItems(ui.Center)
+    .Gap(8)
+    .Children(|| {
+      let _ = ui.Text(c, "docx2md").FontSize(18).Bold()
+      let _ = ui
+        .Text(c, "Word and Markdown, equations and figures intact")
+        .FontSize(12)
+        .TextColor(t.TextMuted)
+    })
+}
+
+fn tools_row(app: mut Ref<App>, c: Ref<ui.Context>) {
+  let _ = ui
+    .Row(c)
+    .Gap(8)
+    .AlignItems(ui.Center)
+    .Children(|| {
+      if ui.Button(c, "Add files...").Disabled(app.busy).Clicked() {
+        pick_files(app)
+      }
+      if ui.Button(c, "Add folder...").Disabled(app.busy).Clicked() {
+        pick_folder(app)
+      }
+      let _ = ui.Spacer(c)
+      if ui
+        .Button(c, "Clear")
+        .Disabled(app.busy || app.files.is_empty())
+        .Clicked() {
+        app.files = []
+        app.log = []
+      }
+    })
+}
+
+fn file_row(c: Ref<ui.Context>, name: string, dir: string) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let _ = ui
+    .Row(c)
+    .Gap(8)
+    .AlignItems(ui.Center)
+    .PaddingY(2)
+    .Children(|| {
+      let _ = ui.Text(c, name).FontSize(13)
+      let _ = ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted)
+    })
+}
+
+fn file_list(app: mut Ref<App>, c: Ref<ui.Context>) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let _ = ui
+    .Scroll(c)
+    .Fill()
+    .Children(|| {
+      for file in app.files.clone() {
+        file_row(c, filepath.Base(file), filepath.Dir(file))
+      }
+    })
+  let _ = t
+}
+
+fn empty_hint(c: Ref<ui.Context>) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let _ = ui
+    .Column(c)
+    .Fill()
+    .Center()
+    .Children(|| {
+      let _ = ui
+        .Text(c, "Drop .docx or .md files or folders here")
+        .TextColor(t.TextMuted)
+    })
+}
+
+fn drop_zone(app: mut Ref<App>, c: Ref<ui.Context>) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let zone = ui
+    .Column(c)
+    .FillWidth()
+    .Grow(1)
+    .MinHeight(110)
+    .Padding(8)
+    .Radius(8)
+    .Border(1, t.Border)
+  let dropped = zone.DroppedFiles()
+  if !dropped.is_empty() {
+    let added = app.add(dropped)
+    app.line(f"{added} {kind_of(app.mode)} dropped")
+  }
+  let _ = zone.Children(|| {
+    if app.files.is_empty() { empty_hint(c) } else { file_list(app, c) }
+  })
+}
+
+fn out_row(app: mut Ref<App>, c: Ref<ui.Context>) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let hint = if app.out.is_empty() {
+    default_out(app.files, app.mode)
+  } else {
+    ""
+  }
+  let _ = ui
+    .Row(c)
+    .Gap(8)
+    .AlignItems(ui.Center)
+    .Children(|| {
+      let _ = ui.Text(c, "Output").FontSize(12).TextColor(t.TextMuted).Width(52)
+      let _ = ui
+        .TextInput(c, &app.out)
+        .Placeholder(hint)
+        .Disabled(app.busy)
+        .FillWidth()
+      if ui.Button(c, "Choose...").Disabled(app.busy).Clicked() {
+        pick_out_dir(app)
+      }
+    })
+}
+
+fn convert_row(app: mut Ref<App>, c: Ref<ui.Context>) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let _ = ui
+    .Row(c)
+    .Gap(10)
+    .AlignItems(ui.Center)
+    .Children(|| {
+      if ui
+        .PrimaryButton(c, "Convert")
+        .Disabled(app.busy || app.files.is_empty())
+        .Clicked() {
+        start_convert(app)
+      }
+      if app.busy {
+        let _ = ui.Spinner(c).Width(18)
+        let _ = ui.Text(c, "converting...").FontSize(12).TextColor(t.TextMuted)
+      }
+    })
+}
+
+fn log_pane(app: mut Ref<App>, c: Ref<ui.Context>) {
+  let Some(t) = c.Theme() else {
+    return
+  }
+  let _ = ui
+    .ScrollBoth(c)
+    .FillWidth()
+    .Height(150)
+    .Padding(8)
+    .Radius(8)
+    .Background(t.Surface)
+    .Children(|| {
+      if app.log.is_empty() {
+        let _ = ui.Text(c, "Ready.").FontSize(12).TextColor(t.TextMuted)
+      }
+      for entry in app.log.clone() {
+        let _ = ui.Text(c, entry).FontSize(12).TextColor(t.Text).Wrap()
+      }
+    })
+}
+
+fn view(app: mut Ref<App>, c: Ref<ui.Context>) {
+  let previous = app.mode
+  let _ = ui
+    .Column(c)
+    .Fill()
+    .Padding(18)
+    .Gap(12)
+    .Children(|| {
+      title_bar(c)
+      let _ = ui.Segmented(c, &app.mode, "Word -> Markdown", "Markdown -> Word")
+      if app.mode != previous {
+        app.files = []
+        app.out = ""
+        app.log = []
+      }
+      tools_row(app, c)
+      drop_zone(app, c)
+      out_row(app, c)
+      convert_row(app, c)
+      log_pane(app, c)
+    })
+}
+
+fn main() {
+  let mut app = App {
+    mode: 0,
+    files: [],
+    out: "",
+    log: [],
+    busy: false,
+    win: None,
+    ..,
+  }
+  mygo.App.WhenReady(|| {
+    let mut opts = mygo.WindowOptions {
+      Title: "docx2md",
+      Width: 780,
+      Height: 660,
+      MinWidth: 560,
+      MinHeight: 480,
+      StateKey: "main",
+      Content: Some(ui.View(|c| view(&app, c))),
+      ..,
+    }
+    let created = mygo.NewWindow(opts)
+    app.win = created
+    seed_from_args(&app)
+    match find_pandoc() {
+      Ok(found) => app.line(f"pandoc: {found}"),
+      Err(e) => app.line(f"error: {e} - install pandoc, or set PANDOC"),
+    }
+  })
+  if let Err(e) = mygo.App.Run() { let _ = fmt.Println(f"docx2md: {e}") }
+}

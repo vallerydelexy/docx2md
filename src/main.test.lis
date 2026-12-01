@@ -1,0 +1,39 @@
+// The window's state: either direction, whatever the user hands it.
+#[test]
+fn markdown_files_switch_the_window_over() {
+  let mut app = App {
+    mode: 0,
+    files: [],
+    out: "stale",
+    log: ["stale"],
+    busy: false,
+    win: None,
+    ..,
+  }
+  assert app.add(["a.md"]) == 1
+  assert app.mode == 1
+  assert app.out == ""
+  assert app.log.is_empty()
+  // the same file twice adds nothing
+  assert app.add(["a.md"]) == 0
+  assert app.files.length() == 1
+  // a Word file switches back and takes the Markdown list with it
+  assert app.add(["b.docx"]) == 1
+  assert app.mode == 0
+  assert app.files.length() == 1
+}
+
+#[test]
+fn word_files_switch_it_back() {
+  let mut app = App {
+    mode: 1,
+    files: [],
+    out: "",
+    log: [],
+    busy: false,
+    win: None,
+    ..,
+  }
+  assert app.add(["notes.docx"]) == 1
+  assert app.mode == 0
+}

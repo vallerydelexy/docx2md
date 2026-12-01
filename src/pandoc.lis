@@ -1,0 +1,227 @@
+// Pandoc engine: Word <-> Markdown, ported from tools/docx2md.py and tools/md2docx.py.
+// The AST surgery of the Python version is a Lua filter here, which pandoc runs
+// in its own pass: layout-frame tables become plain paragraphs, Word's `~`
+// inside \text{} becomes a space, images lose their Word layout attributes.
+import "go:errors"
+import "go:io/fs"
+import "go:os"
+import "go:os/exec"
+import "go:path/filepath"
+import "go:regexp"
+import "go:strings"
+
+const FILTER_LUA = r"local function has_inline(blocks)
+  return #pandoc.utils.blocks_to_inlines(blocks) > 0
+end
+
+local function flatten_table(tbl)
+  local rows = pandoc.List()
+  for _, r in ipairs(tbl.head.rows) do rows:insert(r) end
+  for _, body in ipairs(tbl.bodies) do
+    for _, r in ipairs(body.head) do rows:insert(r) end
+    for _, r in ipairs(body.body) do rows:insert(r) end
+  end
+  for _, r in ipairs(tbl.foot.rows) do rows:insert(r) end
+  local blocks = pandoc.List()
+  for _, row in ipairs(rows) do
+    for _, cell in ipairs(row.cells) do
+      if has_inline(cell.contents) then
+        for _, b in ipairs(cell.contents) do blocks:insert(b) end
+      end
+    end
+  end
+  return blocks
+end
+
+local function tidy_math(el)
+  el.text = el.text:gsub([[\text{([^}]*)}]], function(s)
+    return [[\text{]] .. s:gsub('~', ' ') .. '}'
+  end)
+  return el
+end
+
+local function tidy_image(el)
+  el.attributes = {}
+  return el
+end
+
+return {
+  { Table = flatten_table },
+  { Math = tidy_math, Image = tidy_image },
+}
+"
+
+fn find_pandoc() -> Result<string, error> {
+  let from_env = os.Getenv("PANDOC")
+  if !from_env.is_empty() { return Ok(from_env) }
+  match exec.LookPath("pandoc") {
+    Partial.Ok(found) => Ok(found),
+    Partial.Both(found, _) => Ok(found),
+    Partial.Err(_) => {
+      let home = os.UserHomeDir()?
+      let guess = filepath.Join(
+        home,
+        "AppData",
+        "Local",
+        "Pandoc",
+        "pandoc.exe",
+      )
+      match os.Stat(guess) {
+        Ok(_) => Ok(guess),
+        Err(_) => Err(errors.New(
+          "pandoc not found - install it, or set PANDOC to its path",
+        )),
+      }
+    },
+  }
+}
+
+// Written once per run; pandoc reads it on every conversion.
+fn write_filter() -> Result<string, error> {
+  let path = filepath.Join(os.TempDir(), "docx2md-flat.lua")
+  os.WriteFile(path, FILTER_LUA.bytes(), 0o644)?
+  Ok(path)
+}
+
+fn slug_of(path: string) -> string {
+  let base = filepath.Base(path)
+  let stem = strings.TrimSuffix(base, filepath.Ext(base))
+  let re = regexp.MustCompile("[^a-z0-9]+")
+  strings.Trim(re.ReplaceAllString(strings.ToLower(stem), "-"), "-")
+}
+
+// os.ReadDir binds as Partial: the entries can come back with an error.
+fn read_dir(dir: string) -> Result<Slice<fs.DirEntry>, error> {
+  match os.ReadDir(dir) {
+    Partial.Ok(entries) => Ok(entries),
+    Partial.Both(entries, _) => Ok(entries),
+    Partial.Err(e) => Err(e),
+  }
+}
+
+fn is_dir(path: string) -> bool {
+  os.Stat(path).map_or(false, |info| info.IsDir())
+}
+
+// The .docx/.md files of a directory, sorted, as pandoc paths.
+fn dir_files(dir: string, ext: string) -> Slice<string> {
+  read_dir(dir).map_or([], |entries| entries
+    .filter(|e| !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ext))
+    .map(|e| filepath.Join(dir, e.Name())))
+}
+
+fn has_ext(path: string, ext: string) -> bool {
+  strings.HasSuffix(strings.ToLower(path), ext)
+}
+
+// Word -> Markdown. Images go to <out>/media/<slug>-<name>, the markdown points there.
+fn convert_docx(
+  pandoc: string,
+  filter: string,
+  docx: string,
+  out_dir: string,
+) -> Result<string, error> {
+  let slug = slug_of(docx)
+  // pandoc runs in the temp dir, so both paths must be absolute
+  let docx = filepath.Abs(docx)?
+  let target = filepath.Abs(filepath.Join(out_dir, f"{slug}.md"))?
+  let work = os.MkdirTemp("", "docx2md-")?
+  let mut cmd = exec.Command(
+    pandoc,
+    docx,
+    "-t",
+    "markdown-raw_html",
+    "--wrap=none",
+    "--extract-media=.",
+    f"--lua-filter={filter}",
+    "-o",
+    target,
+  )
+  cmd.Dir = work
+  let run = cmd.CombinedOutput()
+  let media_src = filepath.Join(work, "media")
+  let media_dst = filepath.Join(out_dir, "media")
+  let mut text = ""
+  match run {
+    Err(e) => {
+      let _ = os.RemoveAll(work)
+      return Err(errors.New(f"{filepath.Base(docx)}: pandoc failed - {e}"))
+    },
+    Ok(_) => {
+      text = match os.ReadFile(target) {
+        Ok(bytes) => bytes as string,
+        Err(e) => {
+          let _ = os.RemoveAll(work)
+          return Err(e)
+        },
+      }
+    },
+  }
+  if is_dir(media_src) {
+    os.MkdirAll(media_dst, 0o755)?
+    for entry in read_dir(media_src)? {
+      let name = entry.Name()
+      let bytes = os.ReadFile(filepath.Join(media_src, name))?
+      os.WriteFile(filepath.Join(media_dst, f"{slug}-{name}"), bytes, 0o644)?
+      text = strings.ReplaceAll(text, f"./media/{name}", f"media/{slug}-{name}")
+    }
+  }
+  os.WriteFile(target, text.bytes(), 0o644)?
+  let _ = os.RemoveAll(work)
+  Ok(target)
+}
+
+// Markdown -> Word. $LaTeX$ becomes a native Word equation, media/ is embedded.
+fn convert_md(
+  pandoc: string,
+  md: string,
+  out_dir: string,
+) -> Result<string, error> {
+  let stem = strings.TrimSuffix(filepath.Base(md), filepath.Ext(md))
+  let target = filepath.Join(out_dir, f"{stem}.docx")
+  let mut cmd = exec.Command(
+    pandoc,
+    md,
+    "-o",
+    target,
+    f"--resource-path={filepath.Dir(md)}",
+  )
+  match cmd.CombinedOutput() {
+    Ok(_) => Ok(target),
+    Err(_) => Err(errors.New(f"{filepath.Base(md)}: pandoc could not read it")),
+  }
+}
+
+// Converts each file, reporting one line per file, and returns how many failed.
+fn run_batch(
+  pandoc: string,
+  filter: string,
+  files: Slice<string>,
+  out_dir: string,
+  mode: int,
+  report: fn(string),
+) -> int {
+  let mut failed = 0
+  for file in files {
+    let result = if mode == 0 {
+      convert_docx(pandoc, filter, file, out_dir)
+    } else {
+      convert_md(pandoc, file, out_dir)
+    }
+    match result {
+      Ok(target) => report(f"{filepath.Base(file)} -> {target}"),
+      Err(e) => {
+        failed += 1
+        report(f"error: {e}")
+      },
+    }
+  }
+  failed
+}
+
+// "<parent of the first input>-md" / "-docx", as the Python tools defaulted.
+fn default_out(files: Slice<string>, mode: int) -> string {
+  if files.is_empty() { return "" }
+  let parent = filepath.Dir(files[0])
+  if mode == 0 { f"{parent}-md" } else { f"{parent}-docx" }
+}

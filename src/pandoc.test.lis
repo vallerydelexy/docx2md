@@ -1,0 +1,124 @@
+import "go:archive/zip"
+import "go:errors"
+import "go:io"
+// Checks the engine against the Markdown the Python tools produced in
+// ../documents-md, using the sample documents in ../documents.
+import "go:os"
+import "go:path/filepath"
+import "go:strings"
+
+// Tests run in src/, so the samples sit one or two levels up.
+fn samples(sub: string) -> string {
+  let near = filepath.Join("..", sub)
+  if is_dir(near) { near } else { filepath.Join("..", "..", sub) }
+}
+
+#[test]
+fn slugs_read_as_file_names() {
+  assert slug_of(r"C:\docs\Furtherr Trigonometry.docx") ==
+  "furtherr-trigonometry"
+  assert slug_of("a  b__c.MD") == "a-b-c"
+  assert slug_of("Leading & trailing-.docx") == "leading-trailing"
+}
+
+#[test]
+fn finds_only_the_matching_files() {
+  // the sample documents live beside the project, not in it
+  if !is_dir(samples("documents")) { return }
+  let found = dir_files(samples("documents"), ".docx")
+  assert found.length() == 6
+  assert found.all(|p| p.ends_with(".docx"))
+}
+
+#[test("docx round trip matches the python output")]
+fn docx_matches_reference() -> Result<(), error> {
+  let pandoc = match find_pandoc() {
+    Ok(found) => found,
+    Err(e) => {
+      let _ = e
+      return Ok(())
+    },
+  }
+  let reference = samples("documents-md")
+  if !is_dir(reference) { return Ok(()) }
+  let out = os.MkdirTemp("", "docx2md-test-")?
+  let filter = write_filter()?
+  let files = dir_files(samples("documents"), ".docx")
+  let failed = run_batch(pandoc, filter, files, out, 0, |line| {
+    let _ = line
+  })
+  assert failed == 0
+
+  for file in files {
+    let name = f"{slug_of(file)}.md"
+    let produced = os.ReadFile(filepath.Join(out, name))? as string
+    let expected = os.ReadFile(filepath.Join(reference, name))? as string
+    assert produced == expected
+  }
+
+  let produced_media = dir_files(filepath.Join(out, "media"), ".png")
+  let expected_media = dir_files(filepath.Join(reference, "media"), ".png")
+  assert produced_media.length() == expected_media.length()
+
+  os.RemoveAll(out)?
+  Ok(())
+}
+
+// With the word/document.xml of a .docx.
+fn docx_xml(path: string) -> Result<string, error> {
+  let reader = zip.OpenReader(path)?
+  let mut xml = ""
+  for maybe_entry in reader.File {
+    let Some(entry) = maybe_entry else {
+      continue
+    }
+    if entry.Name == "word/document.xml" { xml = read_entry(entry)? }
+  }
+  let _ = reader.Close()
+  if xml.is_empty() {
+    return Err(errors.New(f"{filepath.Base(path)}: no word/document.xml"))
+  }
+  Ok(xml)
+}
+
+fn read_entry(entry: Ref<zip.File>) -> Result<string, error> {
+  let handle = entry.Open()?
+  defer handle.Close()
+  match io.ReadAll(handle) {
+    Partial.Ok(bytes) => Ok(bytes as string),
+    Partial.Both(bytes, _) => Ok(bytes as string),
+    Partial.Err(e) => Err(e),
+  }
+}
+
+#[test("markdown goes back to word")]
+fn markdown_becomes_docx() -> Result<(), error> {
+  let pandoc = match find_pandoc() {
+    Ok(found) => found,
+    Err(e) => {
+      let _ = e
+      return Ok(())
+    },
+  }
+  let source = samples("documents-md")
+  if !is_dir(source) { return Ok(()) }
+  let out = os.MkdirTemp("", "md2docx-test-")?
+  let files = dir_files(source, ".md")
+  let failed = run_batch(pandoc, "", files, out, 1, |line| {
+    let _ = line
+  })
+  assert failed == 0
+  for file in files {
+    let stem = strings.TrimSuffix(filepath.Base(file), ".md")
+    let target = filepath.Join(out, f"{stem}.docx")
+    assert is_dir(target) == false
+    let assert Ok(info) = os.Stat(target)
+    assert info.Size() > 0
+    // the Word file really carries an equation and an embedded image
+    let xml = docx_xml(target)?
+    assert xml.contains("m:oMath")
+    assert xml.contains("<w:drawing")
+  }
+  os.RemoveAll(out)?
+  Ok(())
+}
